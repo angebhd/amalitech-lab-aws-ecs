@@ -1,66 +1,36 @@
-# Photo Uploader — Infrastructure
+# AWS ECS CI/CD — Infrastructure
 
 CloudFormation (deployed via **GitSync**) for a highly available, containerized
-full-stack **photo gallery** on **Amazon ECS (Fargate)**: upload images with
-descriptions, store the bytes in a **private S3 bucket** served through
-**CloudFront** (OAC), and keep descriptions in **Amazon RDS PostgreSQL**.
-Deployments are **blue/green** via CodeDeploy, triggered by image pushes.
+Java web app on **Amazon ECS (Fargate)** with **blue/green** deployments.
 
-> This is the **`infrastructure`** branch — infra code only. The application
-> code (Spring Boot app + `Dockerfile`) lives on `main`.
+> This is the **`infrastructure`** orphan branch — infra code only. The
+> application code (Spring Boot app + `Dockerfile`) lives on `main`.
 
 ## Architecture
 
 ```
-Browser ──▶ ALB (public subnets, 2 AZ)  ──prod :80 / test :8080──▶ blue/green TGs
-                                                  │
-                                                  ▼
-                       ECS Fargate service (private subnets, 2 AZ)
-                          │  upload bytes ──▶ S3 (private)   metadata ──▶ RDS PostgreSQL
-                          │  pulls image + secrets + logs via VPC endpoints (NO NAT)
-                          ▼
-                        Amazon ECR
+Internet ──▶ ALB (public subnets, 2 AZ)
+                │  prod listener :80  ┐
+                │  test listener :8080│─▶ blue / green target groups
+                ▼
+        ECS Fargate service (private subnets, 2 AZ)
+                │   pulls image via VPC endpoints (ecr.api / ecr.dkr / s3 / logs)
+                ▼
+              Amazon ECR (immutable tags, scan on push)
 
-Browser ──▶ CloudFront (PriceClass_200, OAC) ──▶ S3 image bucket (private)
-
-GitHub Actions ──(OIDC)──▶ build + push image (latest + sha) to ECR
-                       └──▶ seed config-source.zip ONCE (taskdef from SSM + appspec)
-ECR `latest` push ──▶ EventBridge ──▶ CodePipeline (S3 source) ──▶ CodeDeploy (blue/green) ──▶ ECS
+GitHub Actions ──(OIDC)──▶ build + push immutable SHA image to ECR
+                       └──▶ upload config-source.zip (taskdef+appspec, image baked in)
+ECR push ──▶ EventBridge ──▶ CodePipeline (S3 source) ──▶ CodeDeploy (blue/green) ──▶ ECS
 ```
 
-## Key design choices
-
-- **No NAT Gateway.** The private subnets have no route to the internet; tasks
-  reach AWS only through **VPC endpoints**: `ecr.api`, `ecr.dkr`, `logs`,
-  `secretsmanager` (interface) + `s3` (gateway). Cost-optimized and fully
-  private egress.
-- **Bootstrap via ECR pull-through cache.** With no NAT the placeholder image
-  can't be pulled from the public internet, so an `ecr-public` pull-through
-  cache rule serves `public.ecr.aws` images over the ECR endpoints. The seed
-  task just returns HTTP 200 until CodeDeploy ships the real image.
-- **Private S3 + CloudFront OAC.** The image bucket blocks all public access;
-  the bucket policy grants `s3:GetObject` only to the CloudFront distribution
-  (matched by `AWS:SourceArn`). No OAI, no public ACLs.
-- **RDS PostgreSQL** (`db.t3.micro`, single-AZ by default — flip `DbMultiAz`),
-  private, encrypted, credentials generated into **Secrets Manager** and
-  injected into the container as `DB_PASSWORD`.
-- **Least-privilege security groups**: ALB `:80` from the internet → tasks
-  `:8080` from the ALB only → endpoints `:443` from tasks only → RDS `:5432`
-  from tasks only.
+- **Single regional NAT Gateway** for private-subnet egress (cost optimization).
+- **VPC interface endpoints** (`ecr.api`, `ecr.dkr`, `logs`) + **S3 gateway
+  endpoint** so image pulls and logging stay on the AWS network.
+- **Least-privilege security groups**: ALB allows `:80` from the internet; tasks
+  accept the container port only from the ALB; endpoints accept `:443` only from
+  tasks.
 - **Auto scaling**: 1 desired / 1 min / 4 max, target tracking on average CPU.
-- **OIDC**: GitHub Actions assumes an IAM role — no static keys.
-
-## CI/CD — task definition lives in SSM, bundle seeded once
-
-The workflow no longer injects role ARNs or re-uploads the deploy bundle on
-every push. Instead:
-
-- CloudFormation renders the **full task definition into SSM Parameter Store**
-  (`/photo-uploader/deploy/taskdef`) with the real role ARNs, RDS/S3/CloudFront
-  environment, the Secrets Manager password reference, and the `:latest` image.
-- The bundle (`taskdef.json` from SSM + `appspec.yaml` from `main`) is **static**,
-  so the workflow seeds `config-source.zip` to the artifact bucket **once**.
-- Each `latest` image push fires the EventBridge rule → CodePipeline → CodeDeploy.
+- **OIDC**: GitHub Actions assumes an IAM role to push to ECR — no static keys.
 
 ## Files
 
@@ -68,35 +38,38 @@ every push. Instead:
 |------|---------|
 | `template.yaml` | The full CloudFormation stack. |
 | `deployment-config.json` | GitSync deployment file (template path + parameters + tags). |
-| `ARCHITECTURE.md` | Diagrams and component reference. |
 
-> `appspec.yaml` lives with the application on `main` under `deploy/`. The
-> task definition is rendered by this template into SSM and pulled into the
-> bundle by the GitHub Actions workflow.
+> The CodeDeploy deploy descriptors (`taskdef.json`, `appspec.yaml`) live with
+> the application on `main` under `deploy/`. The GitHub Actions workflow renders
+> them with the exact image URI and uploads `config-source.zip` to the artifact
+> bucket — the pipeline's S3 source action consumes it.
+
+## Image tagging — strictly immutable
+
+The ECR repo is `IMMUTABLE`. Every build is tagged with the **commit SHA** only;
+no mutable `latest` tag is ever re-pointed. Because the deploy bundle bakes in
+that exact SHA image URI, the pipeline deploys precisely the pushed image —
+there is no ECR source action tracking a moving tag.
 
 ## Deploy (GitSync)
 
-1. CloudFormation console: **Create stack → Sync from Git**, point at this
-   repo/branch, select `deployment-config.json` as the deployment file.
+1. In the CloudFormation console: **Create stack → Sync from Git**, point it at
+   this repo/branch, and select `deployment-config.json` as the deployment file.
 2. CloudFormation provisions the stack and re-syncs on every push to this branch.
 
-### After deploy — GitHub repo variables (app repo, `main`)
+## Bootstrap
 
-| Variable | Value |
-|----------|-------|
-| `AWS_ROLE_ARN` | `GitHubActionsRoleArn` output |
-| `AWS_REGION` | the deployment region |
-| `ECR_REPOSITORY` | `photo-uploader-app` |
+The stack creates cleanly on its own: the service starts on a small public
+placeholder image (`BootstrapImage`) that serves HTTP 200 on the container port,
+so it passes ALB health checks before any application image exists.
 
-Then push to `main`: the workflow builds the image, seeds the bundle, and pushes
-`latest` — which triggers the first blue/green deployment and replaces the
-bootstrap placeholder.
-
-> **Teardown note:** empty the `*-images-*` and `*-artifacts-*` S3 buckets
-> before deleting the stack (CloudFormation cannot delete non-empty buckets).
+Then push to `main` once — the GitHub Actions workflow (OIDC) builds the
+SHA-tagged image, renders `taskdef.json`/`appspec.yaml`, uploads
+`config-source.zip` to the artifact bucket, and pushes the image. That ECR push
+fires EventBridge → CodePipeline → CodeDeploy, which replaces the placeholder
+with the real image (blue/green). Every subsequent push repeats the flow.
 
 ## Outputs
 
-`AlbDnsName`, `CloudFrontDomain`, `ImageBucketName`, `DbEndpoint`,
-`EcrRepositoryUri`, `GitHubActionsRoleArn`, `ArtifactBucketName`,
-`TaskDefParameterName`, `ClusterName`, `ServiceName`.
+`AlbDnsName`, `EcrRepositoryUri`, `GitHubActionsRoleArn`, `ArtifactBucketName`,
+`ClusterName`, `ServiceName`.
