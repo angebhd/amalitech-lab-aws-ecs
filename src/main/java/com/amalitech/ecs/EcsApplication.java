@@ -1,13 +1,13 @@
-package com.amalitech.photo;
+package com.amalitech.ecs;
 
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 
 @SpringBootApplication
-public class PhotoUploaderApplication {
+public class EcsApplication {
 
 	public static void main(String[] args) {
-		SpringApplication.run(PhotoUploaderApplication.class, args);
+		SpringApplication.run(EcsApplication.class, args);
 	}
 
 }

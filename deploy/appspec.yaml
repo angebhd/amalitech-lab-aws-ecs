@@ -4,11 +4,9 @@ Resources:
       Type: AWS::ECS::Service
       Properties:
         # CodeDeploy substitutes <TASK_DEFINITION> with the revision it registers
-        # from taskdef.json. The taskdef is rendered by CloudFormation into SSM
-        # Parameter Store (/photo-uploader/deploy/taskdef) and pulled into the
-        # deploy bundle by the GitHub Actions workflow — see .github/workflows.
+        # from taskdef.json (which already pins the immutable, SHA-tagged image).
         TaskDefinition: <TASK_DEFINITION>
         LoadBalancerInfo:
-          ContainerName: "photo-uploader-app"
+          ContainerName: "ecs-cicd-app"
           ContainerPort: 8080
         PlatformVersion: LATEST

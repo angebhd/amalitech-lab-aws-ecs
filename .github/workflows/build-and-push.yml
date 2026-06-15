@@ -1,15 +1,10 @@
 name: Build and push image to ECR
 
-# Pushing application code builds the container image and pushes it to ECR with
-# two tags: a moving `latest` (what the deploy bundle's task definition points
-# at) and an immutable `<name>_<sha>` for traceability. The `latest` push is the
-# event EventBridge reacts to -> CodePipeline -> CodeDeploy (blue/green).
-#
-# What this workflow deliberately does NOT do (improvement over the previous
-# revision): it does not inject role ARNs into the task definition, and it does
-# not re-upload the deploy bundle on every push. CloudFormation renders the full
-# task definition into SSM Parameter Store, and the bundle (taskdef + appspec)
-# is static, so it is seeded to S3 only once.
+# Pushing application code builds a container image, tags it immutably with the
+# commit SHA, and pushes it to ECR. The push is what EventBridge uses to trigger
+# CodePipeline -> CodeDeploy (blue/green). The deploy bundle (taskdef + appspec)
+# is rendered here with the exact image URI so the pipeline deploys precisely
+# this immutable image -- no mutable "latest" tag is ever moved.
 on:
   push:
     branches: [main]
@@ -28,7 +23,7 @@ permissions:
   contents: read
 
 env:
-  PROJECT: photo-uploader
+  ARTIFACT_BUCKET: ecs-cicd-artifacts # <account>-<region> suffix appended below
 
 jobs:
   build-and-push:
@@ -47,6 +42,19 @@ jobs:
         id: ecr
         uses: aws-actions/amazon-ecr-login@v2
 
+      - name: Look up the real task role ARNs from the running service
+        id: roles
+        run: |
+          # The roles are auto-named by CloudFormation; read their real ARNs from
+          # the service's current task definition so taskdef.json points at roles
+          # that actually exist.
+          TD=$(aws ecs describe-services --cluster ecs-cicd-cluster --services ecs-cicd-service \
+                 --query 'services[0].taskDefinition' --output text)
+          echo "exec=$(aws ecs describe-task-definition --task-definition "$TD" \
+                 --query 'taskDefinition.executionRoleArn' --output text)" >> "$GITHUB_OUTPUT"
+          echo "task=$(aws ecs describe-task-definition --task-definition "$TD" \
+                 --query 'taskDefinition.taskRoleArn' --output text)" >> "$GITHUB_OUTPUT"
+
       - name: Build image
         id: build
         env:
@@ -54,39 +62,65 @@ jobs:
           REPOSITORY: ${{ vars.ECR_REPOSITORY }}
           IMAGE_TAG: ange_buhendwa_${{ github.sha }}
         run: |
-          docker build \
-            -t "$REGISTRY/$REPOSITORY:$IMAGE_TAG" \
-            -t "$REGISTRY/$REPOSITORY:latest" .
-          echo "registry=$REGISTRY" >> "$GITHUB_OUTPUT"
-
-      - name: Seed deploy bundle (once) from SSM Parameter Store
+          IMAGE_URI="$REGISTRY/$REPOSITORY:$IMAGE_TAG"
+          docker build -t "$IMAGE_URI" .
+          echo "image_uri=$IMAGE_URI" >> "$GITHUB_OUTPUT"
+# NO need to inject arn, and to push everytime to S3 | Use parameter 
+      - name: Render deploy bundle (taskdef + appspec)
+        id: render
         env:
+          IMAGE_URI: ${{ steps.build.outputs.image_uri }}
           AWS_REGION: ${{ vars.AWS_REGION }}
+          EXEC_ROLE_ARN: ${{ steps.roles.outputs.exec }}
+          TASK_ROLE_ARN: ${{ steps.roles.outputs.task }}
         run: |
-          # The task definition is rendered by CloudFormation into SSM (it already
-          # carries the real role ARNs, RDS/S3/CloudFront env, and the :latest
-          # image). The bundle is static, so upload it only if it is not already
-          # in the artifact bucket — no per-push S3 writes.
           ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
-          BUCKET="${PROJECT}-artifacts-${ACCOUNT_ID}-${AWS_REGION}"
-          if aws s3api head-object --bucket "$BUCKET" --key config-source.zip >/dev/null 2>&1; then
-            echo "config-source.zip already present — nothing to seed."
-            exit 0
-          fi
-          aws ssm get-parameter --name "/${PROJECT}/deploy/taskdef" \
-            --query 'Parameter.Value' --output text > taskdef.json
+          sed -e "s|__IMAGE_URI__|${IMAGE_URI}|g" \
+              -e "s|__EXEC_ROLE_ARN__|${EXEC_ROLE_ARN}|g" \
+              -e "s|__TASK_ROLE_ARN__|${TASK_ROLE_ARN}|g" \
+              -e "s|__AWS_REGION__|${AWS_REGION}|g" \
+              deploy/taskdef.json > taskdef.json
           cp deploy/appspec.yaml appspec.yaml
           zip -j config-source.zip taskdef.json appspec.yaml
-          aws s3 cp config-source.zip "s3://${BUCKET}/config-source.zip"
-          echo "Seeded config-source.zip to s3://${BUCKET}."
+          echo "bucket=${ARTIFACT_BUCKET}-${ACCOUNT_ID}-${AWS_REGION}" >> "$GITHUB_OUTPUT"
 
-      - name: Push image to ECR
+      - name: Upload deploy bundle to the artifact bucket
         env:
-          REGISTRY: ${{ steps.build.outputs.registry }}
+          BUCKET: ${{ steps.render.outputs.bucket }}
+        run: |
+          # Upload the bundle BEFORE pushing the image, so the pipeline (started
+          # by the ECR push event) reads config that already points at this SHA.
+          aws s3 cp config-source.zip "s3://${BUCKET}/config-source.zip"
+
+      - name: Push image to ECR (skip if the immutable tag already exists)
+        id: push
+        env:
           REPOSITORY: ${{ vars.ECR_REPOSITORY }}
           IMAGE_TAG: ange_buhendwa_${{ github.sha }}
+          IMAGE_URI: ${{ steps.build.outputs.image_uri }}
         run: |
-          # Push the immutable SHA tag first, then `latest` last: the `latest`
-          # push is the single event EventBridge filters on to start the pipeline.
-          docker push "$REGISTRY/$REPOSITORY:$IMAGE_TAG"
-          docker push "$REGISTRY/$REPOSITORY:latest"
+          set +e
+          OUT=$(aws ecr describe-images --repository-name "$REPOSITORY" \
+                  --image-ids imageTag="$IMAGE_TAG" 2>&1)
+          RC=$?
+          set -e
+          if [ "$RC" -eq 0 ]; then
+            echo "Image $IMAGE_TAG already exists (re-run) — skipping push."
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+          elif echo "$OUT" | grep -q 'ImageNotFoundException'; then
+            docker push "$IMAGE_URI"
+            echo "Pushed immutable image: $IMAGE_URI"
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
+          else
+            # Any other error (e.g. AccessDenied) is real — fail loudly instead
+            # of mistaking it for "image not found" and pushing.
+            echo "$OUT" >&2
+            exit 1
+          fi
+
+      - name: Trigger the pipeline directly on a re-run
+        if: steps.push.outputs.pushed == 'false'
+        run: |
+          # On a re-run no ECR push event fires, so start the pipeline explicitly.
+          # It reads the freshly-uploaded config-source.zip (now with correct roles).
+          aws codepipeline start-pipeline-execution --name ecs-cicd-pipeline

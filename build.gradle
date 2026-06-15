@@ -18,20 +18,8 @@ repositories {
 }
 
 dependencies {
-	// Web tier (Spring MVC) + the photo-gallery persistence layer.
 	implementation 'org.springframework.boot:spring-boot-starter-webmvc'
-	implementation 'org.springframework.boot:spring-boot-starter-data-jpa'
-	// PostgreSQL driver for Amazon RDS (descriptions/metadata live here).
-	runtimeOnly 'org.postgresql:postgresql'
-
-	// AWS SDK v2 — only the S3 client is needed (images are stored in S3 and
-	// served through CloudFront). The BOM keeps the transitive versions aligned.
-	implementation platform('software.amazon.awssdk:bom:2.31.6')
-	implementation 'software.amazon.awssdk:s3'
-
 	testImplementation 'org.springframework.boot:spring-boot-starter-webmvc-test'
-	// In-memory database so the context test does not require a live RDS.
-	testRuntimeOnly 'com.h2database:h2'
 	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 

@@ -13,8 +13,7 @@ COPY gradlew settings.gradle build.gradle ./
 COPY gradle ./gradle
 RUN chmod +x gradlew && ./gradlew --no-daemon dependencies || true
 
-# Copy sources and build the jar. Tests are skipped here for image speed (run
-# them locally with ./gradlew test — they boot against an in-memory H2 db).
+# Copy sources and build the jar (tests run in CI, skipped here for image speed).
 COPY src ./src
 RUN ./gradlew --no-daemon clean bootJar -x test
 
