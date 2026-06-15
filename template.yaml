@@ -1,12 +1,14 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >
-  Highly available, containerized Java web tier on Amazon ECS (Fargate). An
-  internet-facing Application Load Balancer fronts a Fargate service running in
-  private subnets across two Availability Zones. Tasks reach the internet
-  through a single regional NAT Gateway and pull images from ECR over interface
-  VPC endpoints. New image pushes flow through EventBridge -> CodePipeline ->
-  CodeDeploy (blue/green). GitHub Actions authenticates via OIDC. Deployed with
-  CloudFormation GitSync.
+  Photo Uploader — a highly available, containerized full-stack photo gallery on
+  Amazon ECS (Fargate). An internet-facing Application Load Balancer fronts a
+  Fargate service running in private subnets across two Availability Zones.
+  Uploaded images are stored in a private S3 bucket and served through CloudFront
+  (Origin Access Control); photo descriptions live in Amazon RDS PostgreSQL.
+  There is NO NAT Gateway — tasks reach AWS services only through VPC endpoints
+  (ECR, S3, CloudWatch Logs, Secrets Manager). New image pushes flow through
+  EventBridge -> CodePipeline -> CodeDeploy (blue/green). GitHub Actions
+  authenticates via OIDC. Deployed with CloudFormation GitSync.
 
 # ---------------------------------------------------------------------------
 # Parameters - direct values, no Mappings.
@@ -14,7 +16,7 @@ Description: >
 Parameters:
   ProjectName:
     Type: String
-    Default: ecs-cicd
+    Default: photo-uploader
     Description: Prefix applied to resource Name tags and resource names.
 
   VpcCidr:
@@ -35,26 +37,17 @@ Parameters:
   PrivateSubnet1Cidr:
     Type: String
     Default: 10.0.10.0/24
-    Description: CIDR block for the private subnet in AZ 1 (ECS tasks).
+    Description: CIDR block for the private subnet in AZ 1 (ECS tasks + RDS).
 
   PrivateSubnet2Cidr:
     Type: String
     Default: 10.0.11.0/24
-    Description: CIDR block for the private subnet in AZ 2 (ECS tasks).
+    Description: CIDR block for the private subnet in AZ 2 (ECS tasks + RDS).
 
   ContainerPort:
     Type: Number
     Default: 8080
     Description: Port the Spring Boot container listens on.
-
-  BootstrapImage:
-    Type: String
-    Default: public.ecr.aws/docker/library/python:3.12-alpine
-    Description: >
-      Placeholder image used ONLY for the initial service creation so the stack
-      can reach a healthy steady state before any application image exists.
-      CodeDeploy replaces it with the real immutable ECR image on the first
-      deployment. Pulled over the NAT gateway (it is a public image).
 
   TaskCpu:
     Type: String
@@ -93,7 +86,38 @@ Parameters:
   HealthCheckPath:
     Type: String
     Default: /
-    Description: ALB target group health check path.
+    Description: ALB target group health check path (the gallery page returns 200).
+
+  DbName:
+    Type: String
+    Default: photos
+    Description: Initial PostgreSQL database name.
+
+  DbInstanceClass:
+    Type: String
+    Default: db.t3.micro
+    AllowedValues: ["db.t3.micro", "db.t3.small"]
+    Description: RDS instance class (db.t3 family).
+
+  DbMultiAz:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Whether RDS runs Multi-AZ. Default "false" (single-AZ) for cost; the DB
+      still sits in a subnet group spanning both private subnets. Set "true" for
+      a standby replica.
+
+  BootstrapImagePath:
+    Type: String
+    Default: ecr-public/docker/library/python:3.12-alpine
+    Description: >
+      Pull-through-cache path for the placeholder image used ONLY for the initial
+      service creation (so the stack reaches a healthy steady state before any
+      application image exists). With no NAT Gateway the public image cannot be
+      pulled directly, so it is fetched through the private ECR pull-through cache
+      (prefix "ecr-public" -> public.ecr.aws) over the ECR VPC endpoints.
+      CodeDeploy replaces it with the real application image on the first deploy.
 
   GitHubOrg:
     Type: String
@@ -174,7 +198,7 @@ Resources:
           Value: !Sub "${ProjectName}-public-2"
 
   # -------------------------------------------------------------------------
-  # Private subnets (ECS tasks) - one per AZ
+  # Private subnets (ECS tasks + RDS) - one per AZ
   # -------------------------------------------------------------------------
   PrivateSubnet1:
     Type: AWS::EC2::Subnet
@@ -228,27 +252,10 @@ Resources:
       RouteTableId: !Ref PublicRouteTable
 
   # -------------------------------------------------------------------------
-  # Regional NAT Gateway - single NAT shared by both private subnets
-  # (cost optimization: one NAT instead of one per AZ).
+  # Private routing - NO NAT Gateway. The private subnets have no default route
+  # to the internet; all AWS access is via VPC endpoints. The S3 gateway
+  # endpoint adds its prefix-list route to this table automatically.
   # -------------------------------------------------------------------------
-  NatEip:
-    Type: AWS::EC2::EIP
-    DependsOn: IgwAttachment
-    Properties:
-      Domain: vpc
-      Tags:
-        - Key: Name
-          Value: !Sub "${ProjectName}-nat-eip"
-
-  NatGateway:
-    Type: AWS::EC2::NatGateway
-    Properties:
-      AllocationId: !GetAtt NatEip.AllocationId
-      SubnetId: !Ref PublicSubnet1
-      Tags:
-        - Key: Name
-          Value: !Sub "${ProjectName}-nat"
-
   PrivateRouteTable:
     Type: AWS::EC2::RouteTable
     Properties:
@@ -256,13 +263,6 @@ Resources:
       Tags:
         - Key: Name
           Value: !Sub "${ProjectName}-private-rt"
-
-  PrivateDefaultRoute:
-    Type: AWS::EC2::Route
-    Properties:
-      RouteTableId: !Ref PrivateRouteTable
-      DestinationCidrBlock: 0.0.0.0/0
-      NatGatewayId: !Ref NatGateway
 
   PrivateSubnet1Assoc:
     Type: AWS::EC2::SubnetRouteTableAssociation
@@ -324,9 +324,25 @@ Resources:
         - Key: Name
           Value: !Sub "${ProjectName}-vpce-sg"
 
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow PostgreSQL from ECS tasks only.
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref TaskSecurityGroup
+          Description: PostgreSQL from ECS tasks only
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-db-sg"
+
   # -------------------------------------------------------------------------
-  # VPC endpoints - private connectivity from Fargate tasks to ECR, logs, S3
-  # so image pulls and logging do not depend on the NAT Gateway.
+  # VPC endpoints - the ONLY way out for the private subnets (no NAT). Tasks
+  # reach ECR (image pulls), S3 (image storage + ECR layers), CloudWatch Logs,
+  # and Secrets Manager (DB password injection) privately.
   # -------------------------------------------------------------------------
   S3GatewayEndpoint:
     Type: AWS::EC2::VPCEndpoint
@@ -376,15 +392,29 @@ Resources:
       SecurityGroupIds:
         - !Ref VpcEndpointSecurityGroup
 
+  SecretsManagerEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.secretsmanager"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+
   # -------------------------------------------------------------------------
-  # ECR repository - scan on push, immutable tags (consistent tagging strategy).
+  # ECR repository (scan on push, lifecycle keep last 10) + pull-through cache
+  # for the public bootstrap image (so it can be pulled with no NAT Gateway).
+  # Tags are mutable so the pipeline can deploy the moving `latest` tag.
   # -------------------------------------------------------------------------
   EcrRepository:
     Type: AWS::ECR::Repository
     Properties:
       RepositoryName: !Sub "${ProjectName}-app"
-      ImageTagMutability: IMMUTABLE
-      # Allow the stack to delete the repo even when it still holds images.
+      ImageTagMutability: MUTABLE
       EmptyOnDelete: true
       ImageScanningConfiguration:
         ScanOnPush: true
@@ -408,6 +438,12 @@ Resources:
         - Key: Name
           Value: !Sub "${ProjectName}-app"
 
+  EcrPublicPullThroughCache:
+    Type: AWS::ECR::PullThroughCacheRule
+    Properties:
+      EcrRepositoryPrefix: ecr-public
+      UpstreamRegistryUrl: public.ecr.aws
+
   # -------------------------------------------------------------------------
   # CloudWatch log group for container logs.
   # -------------------------------------------------------------------------
@@ -421,7 +457,141 @@ Resources:
           Value: !Sub "${ProjectName}-logs"
 
   # -------------------------------------------------------------------------
-  # IAM - task execution role (pull image, write logs) and task role (app).
+  # S3 image bucket - private; reachable only through CloudFront (OAC).
+  # -------------------------------------------------------------------------
+  ImageBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-images-${AWS::AccountId}-${AWS::Region}"
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-images"
+
+  # Restrict S3 reads to this CloudFront distribution only (Origin Access
+  # Control). No public access; no legacy OAI.
+  ImageBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ImageBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudFrontOACReadOnly
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub "${ImageBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${CloudFrontDistribution}"
+
+  CloudFrontOac:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${ProjectName}-oac"
+        Description: OAC for the photo image bucket.
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub "${ProjectName} image delivery"
+        # Price Class 200 per the requirement (NA, EU, Asia edge locations).
+        PriceClass: PriceClass_200
+        Origins:
+          - Id: s3-images
+            DomainName: !GetAtt ImageBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt CloudFrontOac.Id
+            S3OriginConfig:
+              # Must be empty when using OAC (the legacy OAI field).
+              OriginAccessIdentity: ""
+        DefaultCacheBehavior:
+          TargetOriginId: s3-images
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          # Managed "CachingOptimized" cache policy.
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-cdn"
+
+  # -------------------------------------------------------------------------
+  # Amazon RDS PostgreSQL - private, single-AZ by default (parameterised),
+  # credentials generated into Secrets Manager.
+  # -------------------------------------------------------------------------
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Private subnets for the RDS instance.
+      SubnetIds:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-db-subnets"
+
+  DbSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${ProjectName}-db"
+      Description: RDS PostgreSQL master credentials for the photo uploader.
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"photoadmin"}'
+        GenerateStringKey: password
+        PasswordLength: 24
+        ExcludePunctuation: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-db-secret"
+
+  DbInstance:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub "${ProjectName}-db"
+      Engine: postgres
+      DBInstanceClass: !Ref DbInstanceClass
+      AllocatedStorage: "20"
+      StorageType: gp3
+      StorageEncrypted: true
+      DBName: !Ref DbName
+      MasterUsername: !Sub "{{resolve:secretsmanager:${DbSecret}:SecretString:username}}"
+      MasterUserPassword: !Sub "{{resolve:secretsmanager:${DbSecret}:SecretString:password}}"
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups:
+        - !Ref DbSecurityGroup
+      MultiAZ: !Ref DbMultiAz
+      PubliclyAccessible: false
+      BackupRetentionPeriod: 1
+      DeletionProtection: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-db"
+
+  # -------------------------------------------------------------------------
+  # IAM - task execution role (pull image, write logs, read DB secret, use the
+  # pull-through cache) and task role (app: read/write images in S3).
   # -------------------------------------------------------------------------
   TaskExecutionRole:
     Type: AWS::IAM::Role
@@ -435,6 +605,26 @@ Resources:
             Action: sts:AssumeRole
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: read-db-secret
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # ECS injects DB_PASSWORD from this secret at task start.
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DbSecret
+        - PolicyName: pull-through-cache
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # First pull of the bootstrap image creates/imports the cached repo.
+              - Effect: Allow
+                Action:
+                  - ecr:CreateRepository
+                  - ecr:BatchImportUpstreamImage
+                  - ecr:TagResource
+                Resource: !Sub "arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/ecr-public/*"
       Tags:
         - Key: Name
           Value: !Sub "${ProjectName}-task-exec-role"
@@ -449,12 +639,80 @@ Resources:
             Principal:
               Service: ecs-tasks.amazonaws.com
             Action: sts:AssumeRole
+      Policies:
+        - PolicyName: image-bucket-access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # The app uploads (and may re-read) image objects. No ACLs, no
+              # bucket-level or delete permissions - least privilege.
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                Resource: !Sub "${ImageBucket.Arn}/*"
       Tags:
         - Key: Name
           Value: !Sub "${ProjectName}-task-role"
 
   # -------------------------------------------------------------------------
-  # ECS cluster, task definition (seed), Fargate service.
+  # Task definition rendered into SSM Parameter Store.
+  #
+  # This is the single source of truth the pipeline deploys: CloudFormation
+  # bakes in the real role ARNs, the RDS/S3/CloudFront environment, the DB
+  # password secret reference, and the `:latest` image. The GitHub Actions
+  # workflow pulls this value from SSM (it never injects ARNs itself) and seeds
+  # the static deploy bundle to S3 exactly once.
+  # -------------------------------------------------------------------------
+  TaskDefinitionParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${ProjectName}/deploy/taskdef"
+      Type: String
+      Description: Rendered ECS task definition consumed by CodeDeploy.
+      Value: !Sub |
+        {
+          "family": "${ProjectName}-task",
+          "networkMode": "awsvpc",
+          "requiresCompatibilities": ["FARGATE"],
+          "cpu": "${TaskCpu}",
+          "memory": "${TaskMemory}",
+          "executionRoleArn": "${TaskExecutionRole.Arn}",
+          "taskRoleArn": "${TaskRole.Arn}",
+          "containerDefinitions": [
+            {
+              "name": "${ProjectName}-app",
+              "image": "${EcrRepository.RepositoryUri}:latest",
+              "essential": true,
+              "portMappings": [
+                { "containerPort": ${ContainerPort}, "protocol": "tcp" }
+              ],
+              "environment": [
+                { "name": "DB_HOST", "value": "${DbInstance.Endpoint.Address}" },
+                { "name": "DB_PORT", "value": "${DbInstance.Endpoint.Port}" },
+                { "name": "DB_NAME", "value": "${DbName}" },
+                { "name": "DB_USERNAME", "value": "photoadmin" },
+                { "name": "IMAGE_BUCKET", "value": "${ImageBucket}" },
+                { "name": "CLOUDFRONT_DOMAIN", "value": "${CloudFrontDistribution.DomainName}" },
+                { "name": "AWS_REGION", "value": "${AWS::Region}" }
+              ],
+              "secrets": [
+                { "name": "DB_PASSWORD", "valueFrom": "${DbSecret}:password::" }
+              ],
+              "logConfiguration": {
+                "logDriver": "awslogs",
+                "options": {
+                  "awslogs-group": "/ecs/${ProjectName}",
+                  "awslogs-region": "${AWS::Region}",
+                  "awslogs-stream-prefix": "app"
+                }
+              }
+            }
+          ]
+        }
+
+  # -------------------------------------------------------------------------
+  # ECS cluster, seed task definition, Fargate service.
   # -------------------------------------------------------------------------
   Cluster:
     Type: AWS::ECS::Cluster
@@ -479,12 +737,12 @@ Resources:
       ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
       TaskRoleArn: !GetAtt TaskRole.Arn
       ContainerDefinitions:
-        # Seed definition only. CodeDeploy registers a new revision from the
-        # app's taskdef.json (real ECR image) on the first deployment. The
-        # placeholder just serves HTTP 200 on the container port so the initial
-        # service passes ALB health checks.
+        # Seed definition only. CodeDeploy registers the real revision (from the
+        # SSM-rendered taskdef.json) on the first deployment. The placeholder is
+        # pulled through the ECR cache and just serves HTTP 200 on the container
+        # port so the initial service passes ALB health checks.
         - Name: !Sub "${ProjectName}-app"
-          Image: !Ref BootstrapImage
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${BootstrapImagePath}"
           Command:
             - python3
             - -m
@@ -645,8 +903,8 @@ Resources:
         ScaleOutCooldown: 60
 
   # -------------------------------------------------------------------------
-  # GitHub Actions OIDC - federated role for pushing images to ECR. No
-  # long-lived secrets; trust is scoped to the application repository.
+  # GitHub Actions OIDC - federated role for pushing images and seeding the
+  # deploy bundle. No long-lived secrets; trust scoped to the application repo.
   # -------------------------------------------------------------------------
   GitHubOidcProvider:
     Type: AWS::IAM::OIDCProvider
@@ -696,40 +954,27 @@ Resources:
                   - ecr:UploadLayerPart
                   - ecr:BatchGetImage
                   - ecr:GetDownloadUrlForLayer
-                  - ecr:DescribeImages
                 Resource: !GetAtt EcrRepository.Arn
-        - PolicyName: deploy-bundle-upload
+        - PolicyName: deploy-bundle-seed
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              # Upload the rendered config-source.zip (taskdef + appspec) that the
-              # pipeline's S3 source action consumes.
+              # Seed (and check existence of) the static config-source.zip that
+              # the pipeline's S3 source action consumes.
               - Effect: Allow
                 Action:
                   - s3:PutObject
                   - s3:GetObject
                 Resource: !Sub "${ArtifactBucket.Arn}/config-source.zip"
-        - PolicyName: read-task-roles
+        - PolicyName: read-taskdef-param
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              # Let the workflow discover the real (auto-generated) task role ARNs
-              # from the running service, to render them into taskdef.json.
+              # Read the CloudFormation-rendered task definition from SSM instead
+              # of discovering/injecting role ARNs from the running service.
               - Effect: Allow
-                Action: ecs:DescribeServices
-                Resource: !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/${ProjectName}-cluster/${ProjectName}-service"
-              - Effect: Allow
-                Action: ecs:DescribeTaskDefinition
-                Resource: "*"
-        - PolicyName: trigger-pipeline
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              # On a workflow re-run (image tag already exists, no push event),
-              # the workflow starts the pipeline explicitly.
-              - Effect: Allow
-                Action: codepipeline:StartPipelineExecution
-                Resource: !Sub "arn:aws:codepipeline:${AWS::Region}:${AWS::AccountId}:${Pipeline}"
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ProjectName}/deploy/taskdef"
       Tags:
         - Key: Name
           Value: !Sub "${ProjectName}-github-oidc-role"
@@ -791,7 +1036,12 @@ Resources:
               - Name: !GetAtt TargetGroupGreen.TargetGroupName
 
   # -------------------------------------------------------------------------
-  # Pipeline - S3 artifact store, ECR + S3 sources, CodeDeploy (ECS) deploy.
+  # Pipeline - S3 artifact store + S3 config source, CodeDeploy (ECS) deploy.
+  #
+  # The deploy bundle (taskdef.json + appspec.yaml) is STATIC: the task
+  # definition points at the moving `:latest` image, so there is nothing to
+  # inject per push. The GitHub Actions workflow seeds config-source.zip once;
+  # every `latest` push then re-triggers this pipeline via EventBridge.
   # -------------------------------------------------------------------------
   ArtifactBucket:
     Type: AWS::S3::Bucket
@@ -869,10 +1119,6 @@ Resources:
         Type: S3
         Location: !Ref ArtifactBucket
       Stages:
-        # The deploy bundle (taskdef.json + appspec.yaml) is rendered by the
-        # GitHub Actions workflow with the exact immutable, SHA-tagged image URI
-        # already baked in, then uploaded here as config-source.zip. No ECR
-        # source action is needed - the pipeline deploys precisely that image.
         - Name: Source
           Actions:
             - Name: ConfigSource
@@ -908,7 +1154,9 @@ Resources:
               RunOrder: 1
 
   # -------------------------------------------------------------------------
-  # EventBridge - start the pipeline when a new image is pushed to ECR.
+  # EventBridge - start the pipeline when a new `latest` image is pushed to ECR.
+  # Filtering on the `latest` tag means the parallel SHA-tag push does not
+  # trigger a second, redundant deployment.
   # -------------------------------------------------------------------------
   EventBridgeRole:
     Type: AWS::IAM::Role
@@ -936,7 +1184,7 @@ Resources:
     Type: AWS::Events::Rule
     Properties:
       Name: !Sub "${ProjectName}-ecr-push"
-      Description: Trigger the pipeline on a successful image push to ECR.
+      Description: Trigger the pipeline on a successful `latest` image push to ECR.
       EventPattern:
         source:
           - aws.ecr
@@ -949,6 +1197,8 @@ Resources:
             - SUCCESS
           repository-name:
             - !Ref EcrRepository
+          image-tag:
+            - latest
       Targets:
         - Arn: !Sub "arn:aws:codepipeline:${AWS::Region}:${AWS::AccountId}:${Pipeline}"
           Id: pipeline
@@ -962,6 +1212,18 @@ Outputs:
     Description: Public endpoint for the application (open in a browser).
     Value: !Sub "http://${LoadBalancer.DNSName}"
 
+  CloudFrontDomain:
+    Description: CloudFront domain serving the photo images.
+    Value: !GetAtt CloudFrontDistribution.DomainName
+
+  ImageBucketName:
+    Description: Private S3 bucket holding the uploaded images.
+    Value: !Ref ImageBucket
+
+  DbEndpoint:
+    Description: RDS PostgreSQL endpoint address.
+    Value: !GetAtt DbInstance.Endpoint.Address
+
   EcrRepositoryUri:
     Description: URI to push application images to.
     Value: !GetAtt EcrRepository.RepositoryUri
@@ -973,6 +1235,10 @@ Outputs:
   ArtifactBucketName:
     Description: Bucket holding pipeline artifacts and the config-source.zip.
     Value: !Ref ArtifactBucket
+
+  TaskDefParameterName:
+    Description: SSM parameter holding the rendered ECS task definition.
+    Value: !Ref TaskDefinitionParameter
 
   ClusterName:
     Description: ECS cluster name.

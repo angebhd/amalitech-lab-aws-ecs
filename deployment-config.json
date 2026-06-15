@@ -1,7 +1,7 @@
 {
   "template-file-path": "template.yaml",
   "parameters": {
-    "ProjectName": "ecs-cicd",
+    "ProjectName": "photo-uploader",
     "VpcCidr": "10.0.0.0/16",
     "PublicSubnet1Cidr": "10.0.0.0/24",
     "PublicSubnet2Cidr": "10.0.1.0/24",
@@ -15,13 +15,17 @@
     "MaxTasks": "4",
     "CpuTargetPercent": "50",
     "HealthCheckPath": "/",
+    "DbName": "photos",
+    "DbInstanceClass": "db.t3.micro",
+    "DbMultiAz": "false",
+    "BootstrapImagePath": "ecr-public/docker/library/python:3.12-alpine",
     "GitHubOrg": "angebhd",
     "GitHubRepo": "amalitech-lab-aws-ecs",
     "CreateOidcProvider": "false"
   },
   "tags": {
-    "project": "ecs-cicd",
-    "lab": "aws-ecs-cicd",
+    "project": "photo-uploader",
+    "lab": "aws-ecs-photo-uploader",
     "managed-by": "cloudformation-gitsync"
   }
 }
