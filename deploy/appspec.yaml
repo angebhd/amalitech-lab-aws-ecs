@@ -4,7 +4,8 @@ Resources:
       Type: AWS::ECS::Service
       Properties:
         # CodeDeploy substitutes <TASK_DEFINITION> with the revision it registers
-        # from taskdef.json (which already pins the immutable, SHA-tagged image).
+        # from taskdef.json, whose <IMAGE1_NAME> is filled by the pipeline ECR
+        # source with the digest-pinned URI of the `latest` tag.
         TaskDefinition: <TASK_DEFINITION>
         LoadBalancerInfo:
           ContainerName: "ecs-cicd-app"

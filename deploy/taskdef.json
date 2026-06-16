@@ -4,12 +4,12 @@
   "requiresCompatibilities": ["FARGATE"],
   "cpu": "256",
   "memory": "512",
-  "executionRoleArn": "__EXEC_ROLE_ARN__",
-  "taskRoleArn": "__TASK_ROLE_ARN__",
+  "executionRoleArn": "<EXECUTION_ROLE_ARN>",
+  "taskRoleArn": "<TASK_ROLE_ARN>",
   "containerDefinitions": [
     {
       "name": "ecs-cicd-app",
-      "image": "__IMAGE_URI__",
+      "image": "<IMAGE1_NAME>",
       "essential": true,
       "portMappings": [
         {
@@ -21,7 +21,7 @@
         "logDriver": "awslogs",
         "options": {
           "awslogs-group": "/ecs/ecs-cicd",
-          "awslogs-region": "__AWS_REGION__",
+          "awslogs-region": "<AWS_REGION>",
           "awslogs-stream-prefix": "app"
         }
       }

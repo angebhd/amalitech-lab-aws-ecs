@@ -19,10 +19,17 @@ repositories {
 
 dependencies {
 	implementation 'org.springframework.boot:spring-boot-starter-webmvc'
+	implementation 'org.springframework.boot:spring-boot-starter-actuator'
 	testImplementation 'org.springframework.boot:spring-boot-starter-webmvc-test'
 	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 
 tasks.named('test') {
 	useJUnitPlatform()
+}
+
+// Disable the plain (non-executable) jar so only the Spring Boot fat jar is
+// produced. Keeps the Dockerfile's COPY build/libs/*.jar glob unambiguous.
+tasks.named('jar') {
+	enabled = false
 }
