@@ -4,8 +4,8 @@
   "requiresCompatibilities": ["FARGATE"],
   "cpu": "256",
   "memory": "512",
-  "executionRoleArn": "<EXECUTION_ROLE_ARN>",
-  "taskRoleArn": "<TASK_ROLE_ARN>",
+  "executionRoleArn": "arn:aws:iam::107737161507:role/ecs-cicd-task-exec-role",
+  "taskRoleArn": "arn:aws:iam::107737161507:role/ecs-cicd-task-role",
   "containerDefinitions": [
     {
       "name": "ecs-cicd-app",
@@ -21,7 +21,7 @@
         "logDriver": "awslogs",
         "options": {
           "awslogs-group": "/ecs/ecs-cicd",
-          "awslogs-region": "<AWS_REGION>",
+          "awslogs-region": "eu-north-1",
           "awslogs-stream-prefix": "app"
         }
       }

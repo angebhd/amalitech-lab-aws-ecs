@@ -1,12 +1,11 @@
 name: Build and push image to ECR
 
 # On every qualifying push to main this workflow:
-#   1. Renders deploy/taskdef.json by injecting the task/execution role ARNs and
-#      region from GitHub repository variables (they are not committed to the repo).
-#   2. Uploads the rendered bundle (taskdef + appspec) to S3 as config-source.zip
-#      — but ONLY when the rendered content actually changed (a content hash is
-#      compared against the object already in S3), so no-op pushes don't churn it.
-#   3. Builds and pushes the image to ECR: :ange_buhendwa_<sha> (immutable) and
+#   1. Uploads deploy/taskdef.json + appspec.yaml (role ARNs and region are
+#      hardcoded — nothing is injected) to S3 as config-source.zip — but ONLY when
+#      the content actually changed (a content hash is compared against the object
+#      already in S3), so no-op pushes don't churn it.
+#   2. Builds and pushes the image to ECR: :ange_buhendwa_<sha> (immutable) and
 #      :latest (mutable). The :latest push triggers CodePipeline; the pipeline's
 #      S3 source then reads the config that was uploaded a moment earlier.
 on:
@@ -51,29 +50,14 @@ jobs:
           ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
           echo "bucket=ecs-cicd-artifacts-${ACCOUNT_ID}-${REGION}" >> "$GITHUB_OUTPUT"
 
-      - name: Render deploy config (inject role ARNs + region)
-        id: render
-        env:
-          EXECUTION_ROLE_ARN: ${{ vars.ECS_EXECUTION_ROLE_ARN }}
-          TASK_ROLE_ARN: ${{ vars.ECS_TASK_ROLE_ARN }}
-          REGION: ${{ vars.AWS_REGION }}
-        run: |
-          mkdir -p rendered
-          sed -e "s|<EXECUTION_ROLE_ARN>|${EXECUTION_ROLE_ARN}|g" \
-              -e "s|<TASK_ROLE_ARN>|${TASK_ROLE_ARN}|g" \
-              -e "s|<AWS_REGION>|${REGION}|g" \
-              deploy/taskdef.json > rendered/taskdef.json
-          cp deploy/appspec.yaml rendered/appspec.yaml
-          # The hash covers BOTH the file contents and the injected variable
-          # values, so it changes if either the deploy files OR the variables change.
-          NEW_HASH="$(cat rendered/taskdef.json rendered/appspec.yaml | sha256sum | cut -d' ' -f1)"
-          echo "hash=$NEW_HASH" >> "$GITHUB_OUTPUT"
-
       - name: Upload deploy config to S3 (only if changed)
         env:
           BUCKET: ${{ steps.cfg.outputs.bucket }}
-          NEW_HASH: ${{ steps.render.outputs.hash }}
         run: |
+          # Role ARNs and region are hardcoded in deploy/taskdef.json — nothing is
+          # injected, so we zip and upload the committed files directly.
+          # The hash covers the file contents, so it changes if the deploy files change.
+          NEW_HASH="$(cat deploy/taskdef.json deploy/appspec.yaml | sha256sum | cut -d' ' -f1)"
           # Compare against the hash stored on the existing object's metadata.
           OLD_HASH="$(aws s3api head-object --bucket "$BUCKET" --key config-source.zip \
                         --query 'Metadata.confighash' --output text 2>/dev/null || echo none)"
@@ -81,7 +65,7 @@ jobs:
             echo "Config unchanged (hash $NEW_HASH) — skipping upload."
           else
             echo "Config changed ($OLD_HASH -> $NEW_HASH) — uploading config-source.zip."
-            (cd rendered && zip -q -j ../config-source.zip taskdef.json appspec.yaml)
+            zip -q -j config-source.zip deploy/taskdef.json deploy/appspec.yaml
             aws s3 cp config-source.zip "s3://$BUCKET/config-source.zip" \
               --metadata confighash="$NEW_HASH"
           fi
